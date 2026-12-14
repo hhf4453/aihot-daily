@@ -1,0 +1,110 @@
+name: Daily AIHOT Digest (19:30 UTC+8)
+
+on:
+  schedule:
+    # 11:30 UTC = 19:30 Beijing Time (UTC+8)
+    - cron: "30 11 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: aihot-daily-digest
+  cancel-in-progress: false
+
+jobs:
+  build-pages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      date_str: ${{ steps.gen.outputs.date_str }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate public digest pages and email snapshot (single fetch)
+        id: gen
+        run: |
+          DATE_STR=$(TZ=Asia/Shanghai date +%Y-%m-%d)
+          echo "date_str=${DATE_STR}" >> "$GITHUB_OUTPUT"
+          python scripts/run_cloud_digest.py --generate --site-dir _site --snapshot-file _snapshot/digest_snapshot.json
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Upload email snapshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-snapshot
+          path: _snapshot/digest_snapshot.json
+          retention-days: 1
+
+  deploy-pages:
+    needs: build-pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  send-email:
+    needs: [build-pages, deploy-pages]
+    if: always() && needs.build-pages.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download email snapshot artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: digest-snapshot
+          path: _snapshot
+
+      - name: Verify live date page before attaching link
+        id: verify
+        run: |
+          LINK_READY="false"
+          if [ "${{ needs.deploy-pages.result }}" = "success" ]; then
+            URL="https://hhf4453.github.io/aihot-daily/${{ needs.build-pages.outputs.date_str }}.html"
+            for i in 1 2 3; do
+              if curl -fsI --max-time 10 "$URL" >/dev/null; then
+                LINK_READY="true"
+                break
+              fi
+              sleep 5
+            done
+          fi
+          echo "link_ready=${LINK_READY}" >> "$GITHUB_OUTPUT"
+
+      - name: Send daily digest email via QQ SMTP
+        env:
+          DAILY_REPORT_SMTP_AUTH_CODE: ${{ secrets.DAILY_REPORT_SMTP_AUTH_CODE }}
+          DAILY_REPORT_SENDER: ${{ secrets.DAILY_REPORT_SENDER }}
+          DAILY_REPORT_RECIPIENT: ${{ secrets.DAILY_REPORT_RECIPIENT }}
+        run: |
+          if [ "${{ steps.verify.outputs.link_ready }}" = "true" ]; then
+            python scripts/run_cloud_digest.py --send-snapshot _snapshot/digest_snapshot.json --link-ready
+          else
+            python scripts/run_cloud_digest.py --send-snapshot _snapshot/digest_snapshot.json
+          fi
